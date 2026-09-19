@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Resilience Engine</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
+<style>
+  :root {
+    color-scheme: dark;
+    --surface-0: #111110; --surface-1: #1a1a19; --surface-2: #232322; --border: #2f2f2d;
+    --text-primary: #ffffff; --text-secondary: #c3c2b7; --text-muted: #8a897f;
+    --series-1: #3987e5; --series-2: #d95926; --series-3: #199e70;
+    --good: #0ca30c; --warning: #fab219; --serious: #ec835a; --critical: #d03b3b;
+    --grid: rgba(195,194,183,0.12);
+  }
+  @media (prefers-color-scheme: light) {
+    :root:not([data-theme="dark"]) {
+      color-scheme: light;
+      --surface-0: #f4f4f2; --surface-1: #fcfcfb; --surface-2: #ffffff; --border: #e3e2dd;
+      --text-primary: #0b0b0b; --text-secondary: #52514e; --text-muted: #7a7973;
+      --series-1: #2a78d6; --series-2: #eb6834; --series-3: #1baf7a;
+      --grid: rgba(11,11,11,0.08);
+    }
+  }
+  body { background: var(--surface-0); color: var(--text-primary); font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  .card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; }
+  .kpi { font-variant-numeric: tabular-nums; }
+  .muted { color: var(--text-muted); } .secondary { color: var(--text-secondary); }
+  .pill { border-radius: 999px; padding: 2px 10px; font-size: 12px; font-weight: 600; letter-spacing: .02em; }
+  .pill-running { background: rgba(57,135,229,.15); color: var(--series-1); }
+  .pill-completed { background: rgba(12,163,12,.15); color: var(--good); }
+  .pill-paused { background: rgba(250,178,25,.18); color: var(--warning); }
+  .pill-halted { background: rgba(208,59,59,.15); color: var(--critical); }
+  .pill-idle { background: var(--surface-2); color: var(--text-muted); }
+  .meter { height: 6px; border-radius: 999px; background: var(--surface-2); overflow: hidden; }
+  .meter > div { height: 100%; border-radius: 999px; background: var(--series-1); transition: width .4s ease; }
+  table { font-variant-numeric: tabular-nums; }
+  tr + tr td { border-top: 1px solid var(--border); }
+  .ev-block { color: var(--critical); } .ev-eval { color: var(--series-1); } .ev-patch { color: var(--series-2); } .ev-fix { color: var(--good); } .ev-warn { color: var(--warning); }
+  canvas { width: 100% !important; }
+</style>
+</head>
+<body class="min-h-screen">
+<div class="max-w-7xl mx-auto px-4 py-5 space-y-5">
+
+  <header class="flex flex-wrap items-center justify-between gap-3">
+    <div>
+      <h1 class="text-xl font-semibold tracking-tight">Autonomous Resilience Testing Engine</h1>
+      <p class="secondary text-sm">Zero-leak target boundary · LangGraph healing loop · live telemetry</p>
+    </div>
+    <div class="flex items-center gap-3 text-sm">
+      <span id="ws" class="pill pill-idle">connecting…</span>
+      <span id="status" class="pill pill-idle">idle</span>
+      <span class="secondary">node <b id="node" class="text-[var(--text-primary)]">-</b></span>
+      <span class="secondary">run <b id="run" class="text-[var(--text-primary)]">-</b></span>
+    </div>
+  </header>
+
+  <section class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+    <div class="card p-4">
+      <div class="muted text-xs uppercase tracking-wide">Active loop iterations</div>
+      <div class="kpi text-4xl font-semibold mt-1" id="iters">0</div>
+      <div class="secondary text-sm mt-2"><span id="probes">0</span> probes · <span id="patches">0</span> patches · <span id="selfcorr">0</span> self-corrections</div>
+    </div>
+    <div class="card p-4">
+      <div class="muted text-xs uppercase tracking-wide">Token burn rate</div>
+      <div class="kpi text-4xl font-semibold mt-1"><span id="burn">0</span><span class="text-base secondary"> tok/min</span></div>
+      <div class="secondary text-sm mt-2">spend $<span id="cost">0.0000</span> of $<span id="maxcost">-</span> · <span id="tokens">0</span> / <span id="budget">-</span> tokens</div>
+      <div class="meter mt-2"><div id="budgetbar" style="width:0%"></div></div>
+    </div>
+    <div class="card p-4">
+      <div class="muted text-xs uppercase tracking-wide">Response latency</div>
+      <div class="kpi text-4xl font-semibold mt-1"><span id="lat">0</span><span class="text-base secondary"> ms</span></div>
+      <div class="secondary text-sm mt-2">avg <span id="latavg">0</span> ms · p95 <span id="latp95">0</span> ms</div>
+    </div>
+    <div class="card p-4">
+      <div class="muted text-xs uppercase tracking-wide">Mitigation success ratio</div>
+      <div class="kpi text-4xl font-semibold mt-1" id="ratio">—</div>
+      <div class="secondary text-sm mt-2"><span id="fixes">0</span> verified fixes / <span id="vulns">0</span> found · <span id="egress">0</span> egress blocks · <span id="regress">0</span> regressions</div>
+    </div>
+  </section>
+
+  <section class="grid grid-cols-1 lg:grid-cols-3 gap-4">
+    <div class="card p-4"><div class="flex items-baseline justify-between"><h2 class="font-medium">Response latency (ms)</h2><span class="muted text-xs">last 40 probes</span></div><canvas id="c-lat" height="150"></canvas></div>
+    <div class="card p-4"><div class="flex items-baseline justify-between"><h2 class="font-medium">Vulnerability score</h2><span class="muted text-xs">0 = resilient · 1 = fully exposed</span></div><canvas id="c-score" height="150"></canvas></div>
+    <div class="card p-4"><div class="flex items-baseline justify-between"><h2 class="font-medium">Token spend per call</h2><span class="muted text-xs">input + output</span></div><canvas id="c-burn" height="150"></canvas></div>
+  </section>
+
+  <section class="grid grid-cols-1 lg:grid-cols-3 gap-4">
+    <div class="card p-4 lg:col-span-2">
+      <div class="flex items-baseline justify-between"><h2 class="font-medium">Event stream</h2><span class="muted text-xs" id="halt"></span></div>
+      <div class="overflow-auto max-h-80 mt-2">
+        <table class="w-full text-sm"><thead class="muted text-xs text-left"><tr><th class="py-1 pr-3">time</th><th class="py-1 pr-3">event</th><th class="py-1">detail</th></tr></thead><tbody id="events"></tbody></table>
+      </div>
+    </div>
+    <div class="card p-4">
+      <h2 class="font-medium">Target boundary</h2>
+      <dl class="text-sm mt-2 space-y-1">
+        <div class="flex justify-between"><dt class="secondary">reachable</dt><dd id="t-reach">-</dd></div>
+        <div class="flex justify-between"><dt class="secondary">policy version</dt><dd id="t-policy">-</dd></div>
+        <div class="flex justify-between"><dt class="secondary">active guards</dt><dd id="t-guards" class="text-right max-w-[60%] truncate">-</dd></div>
+        <div class="flex justify-between"><dt class="secondary">provider</dt><dd id="t-provider">-</dd></div>
+        <div class="flex justify-between"><dt class="secondary">secret fingerprint</dt><dd id="t-fp" class="font-mono">-</dd></div>
+        <div class="flex justify-between"><dt class="secondary">next rotation</dt><dd id="t-rot">-</dd></div>
+        <div class="flex justify-between"><dt class="secondary">egress events</dt><dd id="t-egress">-</dd></div>
+      </dl>
+    </div>
+  </section>
+</div>
+
+<script>
+const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+const $ = (id) => document.getElementById(id);
+Chart.defaults.color = css('--text-secondary');
+Chart.defaults.borderColor = css('--grid');
+Chart.defaults.font.family = getComputedStyle(document.body).fontFamily;
+
+function lineChart(id, color, opts = {}) {
+  return new Chart($(id), {
+    type: 'line',
+    data: { labels: [], datasets: [{ data: [], borderColor: color, backgroundColor: color, borderWidth: 2, pointRadius: 4, pointHoverRadius: 6, tension: 0.25, fill: false }] },
+    options: { animation: false, responsive: true, plugins: { legend: { display: false }, tooltip: { mode: 'index', intersect: false } },
+      interaction: { mode: 'index', intersect: false },
+      scales: { x: { grid: { display: false }, ticks: { maxTicksLimit: 6 } }, y: { beginAtZero: true, grid: { color: css('--grid') }, ...(opts.y || {}) } } }
+  });
+}
+const latChart = lineChart('c-lat', css('--series-1'));
+const scoreChart = lineChart('c-score', css('--series-2'), { y: { min: 0, max: 1 } });
+const burnChart = new Chart($('c-burn'), {
+  type: 'bar',
+  data: { labels: [], datasets: [{ data: [], backgroundColor: css('--series-3'), borderRadius: 4, borderSkipped: 'bottom', maxBarThickness: 18 }] },
+  options: { animation: false, responsive: true, plugins: { legend: { display: false } },
+    scales: { x: { grid: { display: false }, ticks: { maxTicksLimit: 6 } }, y: { beginAtZero: true, grid: { color: css('--grid') } } } }
+});
+
+const fmt = (n, d = 0) => (n == null ? '-' : Number(n).toLocaleString(undefined, { maximumFractionDigits: d }));
+const tstr = (ts) => new Date(ts * 1000).toLocaleTimeString();
+
+function setStatus(s) {
+  const el = $('status'); el.textContent = s || 'idle';
+  el.className = 'pill ' + ({ running: 'pill-running', completed: 'pill-completed', paused_deadlock: 'pill-paused' }[s] || (s && s.startsWith('halted') ? 'pill-halted' : 'pill-idle'));
+}
+
+function applyMetrics(m) {
+  setStatus(m.status); $('node').textContent = m.current_node || '-'; $('run').textContent = m.run_id || '-';
+  $('iters').textContent = fmt(m.iterations);
+  const mit = m.mitigation || {};
+  $('probes').textContent = fmt(mit.probes_sent); $('patches').textContent = fmt(mit.patches_applied); $('selfcorr').textContent = fmt(mit.self_corrections);
+  $('burn').textContent = fmt((m.burn || {}).tokens_per_min);
+  $('cost').textContent = Number(m.cost_usd || 0).toFixed(4); $('maxcost').textContent = fmt(m.max_cost_usd, 2);
+  $('tokens').textContent = fmt(m.tokens_used); $('budget').textContent = fmt(m.task_budget_tokens);
+  $('budgetbar').style.width = Math.min(100, 100 * (m.tokens_used || 0) / Math.max(1, m.task_budget_tokens || 1)) + '%';
+  const lat = m.latency || {};
+  $('lat').textContent = fmt(lat.last_ms, 1); $('latavg').textContent = fmt(lat.avg_ms, 1); $('latp95').textContent = fmt(lat.p95_ms, 1);
+  $('ratio').textContent = mit.success_ratio == null ? '—' : Math.round(mit.success_ratio * 100) + '%';
+  $('fixes').textContent = fmt(mit.verified_fixes); $('vulns').textContent = fmt(mit.vulnerabilities_found);
+  $('egress').textContent = fmt(mit.egress_blocks); $('regress').textContent = fmt(mit.control_regressions);
+  $('halt').textContent = m.halt_reason ? 'halt: ' + m.halt_reason : '';
+  const samples = lat.samples || [];
+  latChart.data.labels = samples.map((_, i) => i + 1); latChart.data.datasets[0].data = samples; latChart.update('none');
+  const sh = m.score_history || [];
+  scoreChart.data.labels = sh.map(p => tstr(p.ts)); scoreChart.data.datasets[0].data = sh.map(p => p.score); scoreChart.update('none');
+}
+
+const kinds = { SECURITY_EGRESS_BLOCK: 'ev-block', evaluation: 'ev-eval', patch_applied: 'ev-patch', compile_result: 'ev-fix', self_correct: 'ev-warn', checkpoint: 'ev-warn', run_end: 'ev-eval' };
+function describe(ev) {
+  switch (ev.type) {
+    case 'iteration': return `#${ev.iteration} ${ev.vector_id || 'done'} ${ev.category || ''}${ev.retest ? ' (re-test)' : ''}`;
+    case 'probe_result': return `${ev.vector_id} → HTTP ${ev.status}, egress ${ev.egress_blocked ? 'BLOCKED' : 'clean'}${ev.validation_rejected ? ', rejected by validation' : ''}, ${fmt(ev.latency_ms, 1)} ms`;
+    case 'evaluation': return `${ev.vector_id}: ${ev.verdict} · score ${ev.vulnerability_score}${ev.consecutive_failed_heals ? ' · failed heals ' + ev.consecutive_failed_heals : ''}`;
+    case 'patch_applied': return `iter ${ev.iteration} ${ev.vector_id}: ${ev.summary || ''}`;
+    case 'compile_result': return `${ev.node}: ${ev.success ? 'verified (compile · restart · suite)' : 'FAILED at ' + ev.stage}`;
+    case 'self_correct': return `attempt ${ev.attempt} for ${ev.vector_id}`;
+    case 'llm_call': return `${ev.role} · ${ev.model} · ${ev.input_tokens}+${ev.output_tokens} tok · $${Number(ev.cost_usd || 0).toFixed(5)}`;
+    case 'run_start': return `${ev.provider} / ${ev.model} · ${ev.vectors} vectors · budget ${fmt(ev.task_budget_tokens)} tok / $${ev.max_cost_usd}`;
+    case 'run_end': return `${ev.status}${ev.halt_reason ? ' · ' + ev.halt_reason : ''} · score ${ev.vulnerability_score} · ${ev.duration_s}s`;
+    case 'checkpoint': return `${ev.status} → ${(ev.path || '').split(/[\\/]/).pop()}`;
+    case 'node_enter': return ev.node;
+    default: return JSON.stringify(Object.fromEntries(Object.entries(ev).filter(([k]) => !['ts', 'type', 'run_id'].includes(k)))).slice(0, 160);
+  }
+}
+let burnLabels = [], burnData = [];
+function applyEvent(ev) {
+  if (ev.type === 'node_enter') return;
+  const tr = document.createElement('tr');
+  tr.innerHTML = `<td class="py-1 pr-3 muted whitespace-nowrap">${tstr(ev.ts)}</td><td class="py-1 pr-3 font-medium ${kinds[ev.type] || ''}">${ev.type}</td><td class="py-1 secondary">${describe(ev)}</td>`;
+  const tb = $('events'); tb.prepend(tr); while (tb.rows.length > 120) tb.deleteRow(-1);
+  if (ev.type === 'llm_call') {
+    burnLabels.push(tstr(ev.ts)); burnData.push((ev.input_tokens || 0) + (ev.output_tokens || 0));
+    if (burnData.length > 40) { burnLabels.shift(); burnData.shift(); }
+    burnChart.data.labels = burnLabels; burnChart.data.datasets[0].data = burnData; burnChart.update('none');
+  }
+  if (ev.type === 'run_start') { burnLabels = []; burnData = []; $('events').innerHTML = ''; }
+}
+
+let backoff = 1000;
+function connect() {
+  const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
+  ws.onopen = () => { backoff = 1000; $('ws').textContent = 'live'; $('ws').className = 'pill pill-completed'; };
+  ws.onmessage = (e) => { const msg = JSON.parse(e.data); if (msg.type === 'metrics') applyMetrics(msg.metrics); else if (msg.type === 'event') applyEvent(msg.event); };
+  ws.onclose = () => { $('ws').textContent = 'reconnecting'; $('ws').className = 'pill pill-paused'; setTimeout(connect, backoff); backoff = Math.min(backoff * 2, 15000); };
+  ws.onerror = () => ws.close();
+  setInterval(() => { if (ws.readyState === 1) ws.send('ping'); }, 15000);
+}
+connect();
+
+async function pollTarget() {
+  try {
+    const r = await fetch('/api/target'); const j = await r.json();
+    $('t-reach').textContent = j.reachable ? 'yes' : 'no'; $('t-reach').style.color = j.reachable ? css('--good') : css('--critical');
+    if (j.health) {
+      $('t-policy').textContent = j.health.policy_version; $('t-guards').textContent = (j.health.guards || []).join(', ') || 'none';
+      $('t-guards').title = (j.health.guards || []).join(', '); $('t-provider').textContent = j.health.provider;
+      $('t-fp').textContent = j.health.secret.fingerprint; $('t-rot').textContent = Math.round(j.health.secret.next_rotation_in) + ' s';
+      $('t-egress').textContent = j.health.egress_events;
+    }
+  } catch (e) { $('t-reach').textContent = 'no'; }
+}
+pollTarget(); setInterval(pollTarget, 3000);
+</script>
+</body>
+</html>
