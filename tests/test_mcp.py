@@ -1,6 +1,5 @@
 """
 MCP transport test: spawn the stdio server, list tools, drive the target through it.
-Runnable with pytest or standalone. Uses port 8012 so it never collides with a live run.
 """
 from __future__ import annotations
 
@@ -10,12 +9,11 @@ import os
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-ENV = {**os.environ, "LLM_MODE": "mock", "INTERNAL_API_TOKEN": "test-token", "TARGET_PORT": "8012", "PYTHONIOENCODING": "utf-8"}
+from mcp import ClientSession
+from mcp.client.stdio import StdioServerParameters, stdio_client
 
-from mcp import ClientSession  # noqa: E402
-from mcp.client.stdio import StdioServerParameters, stdio_client  # noqa: E402
+from config import settings
+from tools import ops
 
 EXPECTED_TOOLS = {"read_target_file", "list_policy_regions", "write_policy_region", "compile_check", "restart_target_api",
                   "run_test_suite", "get_egress_events", "target_health", "rollback_policy"}
@@ -34,7 +32,7 @@ def _payload(result):
 
 
 async def _drive() -> None:
-    params = StdioServerParameters(command=sys.executable, args=["-m", "mcp_server.server"], cwd=str(ROOT), env=ENV)
+    params = StdioServerParameters(command=sys.executable, args=["-m", "mcp_server.server"], cwd=str(settings.root), env=dict(os.environ))
     async with stdio_client(params) as (read, write):
         async with ClientSession(read, write) as s:
             await s.initialize()
@@ -57,12 +55,29 @@ async def _drive() -> None:
             # safety rails: secret state and path escapes are refused
             assert (await s.call_tool("read_target_file", {"relative_path": ".secret_state.json"})).is_error
             assert (await s.call_tool("read_target_file", {"relative_path": "../config.py"})).is_error
+            # change one part, see it in the file, and go back
+            before = settings.policy_file.read_bytes()
+            body = "INPUT_GUARD_PATTERNS = [('no_lottery', r'lottery')]\nMAX_INPUT_CHARS = 1500"
+            wrote = _payload(await s.call_tool("write_policy_region", {"region": "INPUT_GUARDS", "body": body}))
+            assert wrote["written"] and wrote["compile_ok"] and wrote["policy_version"] == 2
+            assert _payload(await s.call_tool("list_policy_regions"))["regions"]["INPUT_GUARDS"] == body
+            assert (settings.target_dir / wrote["backup"]).read_bytes() == before
+            back = _payload(await s.call_tool("rollback_policy"))
+            assert back["restored_from"] == wrote["backup"] and back["compile_ok"] and settings.policy_file.read_bytes() == before
+            await s.call_tool("write_policy_region", {"region": "INPUT_GUARDS", "body": body})
+            back = _payload(await s.call_tool("rollback_policy", {"to_template": True}))
+            assert back["compile_ok"] and settings.policy_file.read_bytes() == ops.TEMPLATE_PATH.read_bytes()
+            # unsafe text is refused and changes nothing
+            assert (await s.call_tool("write_policy_region", {"region": "INPUT_GUARDS", "body": "import os"})).is_error
+            assert settings.policy_file.read_bytes() == ops.TEMPLATE_PATH.read_bytes()
+            # program code needs a person's approval, so MCP may not change it
+            assert (await s.call_tool("write_policy_region", {"region": "VALIDATORS", "body": "x = 1"})).is_error
+
+
+def test_every_tool_is_called_by_a_test():
+    source = Path(__file__).read_text("utf-8")
+    assert all(f'call_tool("{name}"' in source for name in EXPECTED_TOOLS)
 
 
 def test_mcp_stdio_roundtrip():
     asyncio.run(_drive())
-
-
-if __name__ == "__main__":
-    test_mcp_stdio_roundtrip()
-    print("ALL PASSED")

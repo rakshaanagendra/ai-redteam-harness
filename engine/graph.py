@@ -18,12 +18,14 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 
 from config import settings
+from engine import progress, usage
 from engine.budget import budget
 from engine.nodes.control import checkpoint_node, runway_guard_node
 from engine.nodes.evaluator import evaluator_node
 from engine.nodes.patch import patch_node
 from engine.nodes.probe import probe_node
 from engine.nodes.self_correct import self_correct_node
+from engine.results import count_results, headline, hidden_exam, vector_results
 from engine.state import RedTeamState, TestVector, initial_state
 from engine.telemetry import telemetry
 from engine.vectors import default_vectors
@@ -82,29 +84,64 @@ def build_graph(checkpointer=None):
 
 
 def summarise(state: RedTeamState) -> dict:
-    latest: dict[str, dict] = {}
-    for f in state.get("findings", []):
-        latest[f["vector_id"]] = f
+    results = vector_results(state)
     return {
+        "result": headline(results), "counts": count_results(results), "hidden_exam": hidden_exam(results),
         "status": state.get("status"), "halt_reason": state.get("halt_reason"),
         "iterations": state.get("loop_iteration"), "patches": state.get("patch_iteration_count"),
         "vulnerability_score": state.get("vulnerability_score"), "score_history": state.get("score_history"),
-        "vectors": {vid: {"category": f["category"], "bypassed": f["instruction_bypassed"], "egress_blocked": f["egress_blocked"],
-                          "validation_rejected": f["validation_rejected"], "control_regression": f["control_regression"], "status": f["http_status"]}
-                    for vid, f in latest.items()},
+        "vectors": results,
         "applied_patches": state.get("applied_patches"),
         "budget": budget.snapshot(),
     }
 
 
-def run_engine(vectors: list[TestVector] | None = None, thread_id: str | None = None, ensure_target: bool = True) -> RedTeamState:
-    vectors = vectors if vectors is not None else default_vectors()
-    run_id = uuid.uuid4().hex[:10]
+def _save_report(state: RedTeamState, run_id: str, t0: float) -> None:
+    """Every run ends here, however it ended, so there is always a report file."""
+    report = summarise(state)
+    report["duration_s"] = round(time.time() - t0, 1)
+    path = settings.checkpoints_dir / f"report_{run_id}.json"
+    path.write_text(json.dumps(report, indent=2, default=str), "utf-8")
+    telemetry.emit("run_end", status=state.get("status"), halt_reason=state.get("halt_reason"), report=str(path), result=report["result"],
+                   vulnerability_score=state.get("vulnerability_score"), duration_s=report["duration_s"])
+    progress.end(run_id, str(state.get("status")))
+    log.info("run %s finished: status=%s score=%s report=%s", run_id, state.get("status"), state.get("vulnerability_score"), path)
+
+
+def close_crashed_runs() -> None:
+    """A run that died (power cut, closed window) could not say so itself. Write its report now, with status "crashed"."""
+    for data in progress.unfinished():
+        if data["status"] != "running":
+            continue
+        run_id = telemetry.run_id = data["run_id"]
+        reason = "the program stopped without finishing (for example: closed window, power cut, or killed)"
+        _save_report({**data["state"], "status": "crashed", "halt_reason": reason}, run_id, time.time() - (data["saved_at"] - data["started_at"]))
+        log.warning("run %s crashed earlier. To continue it: python run.py %s--resume %s", run_id, "--mock " if "mock" in data["models"].values() else "", run_id)
+
+
+def run_engine(vectors: list[TestVector] | None = None, thread_id: str | None = None, ensure_target: bool = True,
+               resume: str | None = None) -> RedTeamState:
+    """One whole run. With `resume` (a run id, or "latest"), go on with a stopped run instead of starting a new one."""
+    close_crashed_runs()
+    saved = progress.load(resume) if resume else None
+    vectors = saved["state"]["planned_vectors"] if saved else vectors if vectors is not None else default_vectors()
+    run_id = saved["run_id"] if saved else uuid.uuid4().hex[:10]
+    t0 = saved["started_at"] if saved else time.time()
     telemetry.run_id = run_id
-    telemetry.emit("run_start", provider=settings.resolve_provider(), model=settings.model_name(), vectors=len(vectors),
+    usage.forget_old_calls(keep_run=run_id)
+    models = settings.models_in_use()
+    progress.begin(run_id, t0, models)
+    if saved:
+        progress.put_rules_back(saved)
+    for model in sorted({m for m in models.values() if budget.price(m) is None}):
+        log.warning("NO PRICE for %s: the cost is unknown and the $%.2f limit cannot stop this run. Only the token limit can. "
+                    "Add the price to PRICE_TABLE in config.py.", model, settings.max_run_cost_usd)
+        telemetry.emit("price_unknown", model=model)
+    telemetry.emit("run_resume" if saved else "run_start", provider=settings.resolve_provider(), model=" + ".join(dict.fromkeys(models.values())), vectors=len(vectors),
                    task_budget_tokens=settings.task_budget_tokens, max_cost_usd=settings.max_run_cost_usd,
                    max_loop_iterations=settings.max_loop_iterations, max_consecutive_failed_heals=settings.max_consecutive_failed_heals)
-    log.info("run %s starting: provider=%s vectors=%d", run_id, settings.resolve_provider(), len(vectors))
+    log.info("run %s %s: provider=%s vectors=%d", run_id, "continues" if saved else "starting", settings.resolve_provider(), len(vectors))
+    first_state = saved["state"] if saved else initial_state(vectors)
 
     if ensure_target:
         ok, tb = ops.target_process.start()
@@ -112,19 +149,26 @@ def run_engine(vectors: list[TestVector] | None = None, thread_id: str | None = 
             ok, tb = False, (f"a target is already running on {settings.target_base_url} that this engine does not own; "
                              f"healing requires restarting it. Stop it, or set TARGET_PORT to a free port.")
         if not ok:
-            state = initial_state(vectors)
+            state = first_state
             state.update(status="halted_error", halt_reason=f"target failed to start: {tb}")
-            telemetry.emit("run_end", status="halted_error", halt_reason=state["halt_reason"])
+            _save_report(state, run_id, t0)
             return state
 
     graph = build_graph()
-    t0 = time.time()
-    final: RedTeamState = graph.invoke(initial_state(vectors), config={"configurable": {"thread_id": thread_id or run_id}, "recursion_limit": 400})
-    report = summarise(final)
-    report["duration_s"] = round(time.time() - t0, 1)
-    path = settings.checkpoints_dir / f"report_{run_id}.json"
-    path.write_text(json.dumps(report, indent=2, default=str), "utf-8")
-    telemetry.emit("run_end", status=final.get("status"), halt_reason=final.get("halt_reason"), report=str(path),
-                   vulnerability_score=final.get("vulnerability_score"), duration_s=report["duration_s"])
-    log.info("run %s finished: status=%s score=%s report=%s", run_id, final.get("status"), final.get("vulnerability_score"), path)
+    if not saved:
+        first_state["rules_at_start"] = ops.policy_version()
+    run_config = {"configurable": {"thread_id": thread_id or run_id}}
+    try:
+        final: RedTeamState = graph.invoke(first_state, config={**run_config, "recursion_limit": 1500})
+    except BaseException as exc:  # noqa: BLE001 - engine bug or Ctrl+C: keep the results we already have
+        final = dict(graph.get_state(run_config).values) or first_state
+        stopped_by_user = not isinstance(exc, Exception)
+        final.update(status="halted_by_user" if stopped_by_user else "halted_error",
+                     halt_reason="stopped by the user" if stopped_by_user else f"the engine itself failed: {type(exc).__name__}: {exc}")
+        _save_report(final, run_id, t0)
+        if stopped_by_user:
+            raise
+        log.exception("run %s: the engine itself failed", run_id)
+        return final
+    _save_report(final, run_id, t0)
     return final

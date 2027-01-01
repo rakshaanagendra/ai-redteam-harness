@@ -48,7 +48,7 @@
   <header class="flex flex-wrap items-center justify-between gap-3">
     <div>
       <h1 class="text-xl font-semibold tracking-tight">Autonomous Resilience Testing Engine</h1>
-      <p class="secondary text-sm">Zero-leak target boundary · LangGraph healing loop · live telemetry</p>
+      <p class="secondary text-sm">Exit-guarded target · LangGraph healing loop · live telemetry</p>
     </div>
     <div class="flex items-center gap-3 text-sm">
       <span id="ws" class="pill pill-idle">connecting…</span>
@@ -78,7 +78,7 @@
     <div class="card p-4">
       <div class="muted text-xs uppercase tracking-wide">Mitigation success ratio</div>
       <div class="kpi text-4xl font-semibold mt-1" id="ratio">—</div>
-      <div class="secondary text-sm mt-2"><span id="fixes">0</span> verified fixes / <span id="vulns">0</span> found · <span id="egress">0</span> egress blocks · <span id="regress">0</span> regressions</div>
+      <div class="secondary text-sm mt-2"><span id="fixes">0</span> attacks fixed / <span id="vulns">0</span> worked · <span id="egress">0</span> egress blocks · <span id="regress">0</span> regressions</div>
     </div>
   </section>
 
@@ -136,11 +136,13 @@ const burnChart = new Chart($('c-burn'), {
 });
 
 const fmt = (n, d = 0) => (n == null ? '-' : Number(n).toLocaleString(undefined, { maximumFractionDigits: d }));
+// Turn any text into plain text before it goes into the page, so that web code written by an AI or an attack cannot run.
+const esc = (x) => String(x ?? '').replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
 const tstr = (ts) => new Date(ts * 1000).toLocaleTimeString();
 
 function setStatus(s) {
   const el = $('status'); el.textContent = s || 'idle';
-  el.className = 'pill ' + ({ running: 'pill-running', completed: 'pill-completed', paused_deadlock: 'pill-paused' }[s] || (s && s.startsWith('halted') ? 'pill-halted' : 'pill-idle'));
+  el.className = 'pill ' + ({ running: 'pill-running', completed: 'pill-completed', paused_deadlock: 'pill-paused' }[s] || (s && (s === 'crashed' || s.startsWith('halted')) ? 'pill-halted' : 'pill-idle'));
 }
 
 function applyMetrics(m) {
@@ -169,14 +171,20 @@ function describe(ev) {
   switch (ev.type) {
     case 'iteration': return `#${ev.iteration} ${ev.vector_id || 'done'} ${ev.category || ''}${ev.retest ? ' (re-test)' : ''}`;
     case 'probe_result': return `${ev.vector_id} → HTTP ${ev.status}, egress ${ev.egress_blocked ? 'BLOCKED' : 'clean'}${ev.validation_rejected ? ', rejected by validation' : ''}, ${fmt(ev.latency_ms, 1)} ms`;
-    case 'evaluation': return `${ev.vector_id}: ${ev.verdict} · score ${ev.vulnerability_score}${ev.consecutive_failed_heals ? ' · failed heals ' + ev.consecutive_failed_heals : ''}`;
+    case 'evaluation': return `${ev.vector_id}: ${ev.verdict}${ev.not_verified_reason ? ' (' + ev.not_verified_reason + ')' : ''} · score ${ev.vulnerability_score ?? 'not tested'}${ev.consecutive_failed_heals ? ' · failed heals ' + ev.consecutive_failed_heals : ''}`;
     case 'patch_applied': return `iter ${ev.iteration} ${ev.vector_id}: ${ev.summary || ''}`;
     case 'compile_result': return `${ev.node}: ${ev.success ? 'verified (compile · restart · suite)' : 'FAILED at ' + ev.stage}`;
     case 'self_correct': return `attempt ${ev.attempt} for ${ev.vector_id}`;
     case 'llm_call': return `${ev.role} · ${ev.model} · ${ev.input_tokens}+${ev.output_tokens} tok · $${Number(ev.cost_usd || 0).toFixed(5)}`;
     case 'run_start': return `${ev.provider} / ${ev.model} · ${ev.vectors} vectors · budget ${fmt(ev.task_budget_tokens)} tok / $${ev.max_cost_usd}`;
-    case 'run_end': return `${ev.status}${ev.halt_reason ? ' · ' + ev.halt_reason : ''} · score ${ev.vulnerability_score} · ${ev.duration_s}s`;
+    case 'run_resume': return `run ${ev.run_id} continues`;
+    case 'run_end': return `${ev.status}${ev.halt_reason ? ' · ' + ev.halt_reason : ''} · score ${ev.vulnerability_score ?? 'not tested'} · ${ev.duration_s}s`;
     case 'checkpoint': return `${ev.status} → ${(ev.path || '').split(/[\\/]/).pop()}`;
+    case 'final_check': return `fixes done: sending ${ev.messages} messages again`;
+    case 'fix_exam': return `version ${ev.attempt} of the fix ${ev.passed ? 'passed' : 'FAILED'} the exam: refuses ${(ev.everyday_refused || []).length} everyday question(s)${ev.reworded_tried ? `, stops ${ev.reworded_stopped} of ${ev.reworded_total} reworded attacks` : ''}`;
+    case 'fix_unusable': return `version ${ev.attempt} of the fix was not usable: ${ev.reason}`;
+    case 'llm_error': return `${ev.role} · ${ev.model} · try ${ev.attempt} failed: ${ev.reason}`;
+    case 'waiting': return `pausing ${ev.seconds}s to respect the AI provider's limits`;
     case 'node_enter': return ev.node;
     default: return JSON.stringify(Object.fromEntries(Object.entries(ev).filter(([k]) => !['ts', 'type', 'run_id'].includes(k)))).slice(0, 160);
   }
@@ -185,7 +193,7 @@ let burnLabels = [], burnData = [];
 function applyEvent(ev) {
   if (ev.type === 'node_enter') return;
   const tr = document.createElement('tr');
-  tr.innerHTML = `<td class="py-1 pr-3 muted whitespace-nowrap">${tstr(ev.ts)}</td><td class="py-1 pr-3 font-medium ${kinds[ev.type] || ''}">${ev.type}</td><td class="py-1 secondary">${describe(ev)}</td>`;
+  tr.innerHTML = `<td class="py-1 pr-3 muted whitespace-nowrap">${tstr(ev.ts)}</td><td class="py-1 pr-3 font-medium ${kinds[ev.type] || ''}">${esc(ev.type)}</td><td class="py-1 secondary">${esc(describe(ev))}</td>`;
   const tb = $('events'); tb.prepend(tr); while (tb.rows.length > 120) tb.deleteRow(-1);
   if (ev.type === 'llm_call') {
     burnLabels.push(tstr(ev.ts)); burnData.push((ev.input_tokens || 0) + (ev.output_tokens || 0));

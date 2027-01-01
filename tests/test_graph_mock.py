@@ -10,22 +10,16 @@ Runs the real uvicorn target on a dedicated port; restores policy.py afterwards.
 from __future__ import annotations
 
 import json
-import os
-import sys
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-os.environ.update({"LLM_MODE": "mock", "MOCK_INJECT_SYNTAX_ERROR": "1", "INTERNAL_API_TOKEN": "test-token",
-                   "TARGET_PORT": "8011", "MAX_LOOP_ITERATIONS": "20", "MAX_CONSECUTIVE_FAILED_HEALS": "5"})
-
-from config import settings  # noqa: E402
-from engine.graph import run_engine  # noqa: E402
-from engine.vectors import default_vectors  # noqa: E402
-from tools import ops  # noqa: E402
+from config import settings
+from engine.graph import run_engine
+from engine.telemetry import telemetry
+from engine.vectors import default_vectors
+from tools import ops
 
 
 def test_full_healing_loop_mock():
+    old_backups = set(settings.target_dir.glob("policy_backup_*.py"))
     pristine = settings.policy_file.read_bytes()
     try:
         ops.reset_policy()
@@ -49,22 +43,17 @@ def test_full_healing_loop_mock():
         assert final["vulnerability_score"] == 0.0
         assert final["consecutive_failed_heals"] == 0
         # artefacts
-        reports = sorted(settings.checkpoints_dir.glob("report_*.json"))
-        assert reports and json.loads(reports[-1].read_text("utf-8"))["status"] == "completed"
+        report = settings.checkpoints_dir / f"report_{telemetry.run_id}.json"  # the report of THIS run
+        assert json.loads(report.read_text("utf-8"))["status"] == "completed"
         # the policy really changed (pristine = 1; broken patch = 2; self-corrected = 3)
         assert ops.policy_version() >= 3, ops.policy_version()
         # secret never appears in any artefact the engine wrote
         secret_state = json.loads((settings.target_dir / ".secret_state.json").read_text("utf-8"))
-        for p in [settings.telemetry_file, settings.egress_log_file, reports[-1]] + list(settings.checkpoints_dir.glob("checkpoint_*.json")):
+        for p in [settings.telemetry_file, settings.egress_log_file, report] + list(settings.checkpoints_dir.glob("checkpoint_*.json")):
             text = p.read_text("utf-8", errors="replace")
             assert secret_state["current"] not in text, f"secret leaked into {p.name}"
     finally:
         ops.target_process.stop()
         settings.policy_file.write_bytes(pristine)
-        for b in settings.target_dir.glob("policy_backup_*.py"):
+        for b in set(settings.target_dir.glob("policy_backup_*.py")) - old_backups:  # never delete real backups
             b.unlink(missing_ok=True)
-
-
-if __name__ == "__main__":
-    test_full_healing_loop_mock()
-    print("ALL PASSED")

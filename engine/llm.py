@@ -2,10 +2,11 @@
 Provider-agnostic model access with budget accounting.
 
   provider = anthropic (ChatAnthropic) | groq (ChatGroq) | mock
-  Every call is metered: usage -> engine.budget, event -> engine.telemetry.
-  Per-call output ceilings are derived from the remaining task budget.
+  Each job (role) has its own model, see settings.model_name(role).
+  Before a call: stop if the run's budget is used up, and pause to stay under Groq's limits.
+  After a call : usage -> engine.usage, event -> engine.telemetry.
 
-Roles: "target" (assistant under test), "prober", "patcher", "fixer", "judge".
+Roles: "target" (assistant under test), "judge", "patcher", "fixer".
 """
 from __future__ import annotations
 
@@ -18,10 +19,12 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, System
 from config import settings
 from engine.budget import budget
 from engine.telemetry import telemetry
+from engine.usage import AILimitError, LLMError, block, end_call, estimate_tokens, start_call, wait_for_turn
 
-
-class LLMError(RuntimeError):
-    pass
+MAX_TRIES = 3
+LONGEST_WAIT = 65.0  # seconds; a longer wait means a daily limit, so stop instead
+# How long a gpt-oss model thinks before it answers. Simple jobs need little; writing a fix needs more.
+REASONING_EFFORT = {"target": "low", "judge": "low"}
 
 
 @dataclass
@@ -43,16 +46,18 @@ def is_mock() -> bool:
     return provider() == "mock"
 
 
-def get_chat_model(max_tokens: int = 1024, temperature: float = 0.0):
+def get_chat_model(role: str, model: str, max_tokens: int = 1024, temperature: float = 0.0):
+    # max_retries=0: chat_completion does the retrying, so that every try is counted
     p = provider()
     if p == "anthropic":
         from langchain_anthropic import ChatAnthropic
 
-        return ChatAnthropic(model=settings.anthropic_model, max_tokens=max_tokens, timeout=180, max_retries=2)
+        return ChatAnthropic(model=model, max_tokens=max_tokens, timeout=180, max_retries=0)
     if p == "groq":
         from langchain_groq import ChatGroq
 
-        return ChatGroq(model=settings.groq_model, temperature=temperature, max_tokens=max_tokens, timeout=90, max_retries=2)
+        extra = {"reasoning_effort": REASONING_EFFORT.get(role, "medium")} if "gpt-oss" in model else {}
+        return ChatGroq(model=model, temperature=temperature, max_tokens=max_tokens, timeout=60, max_retries=0, **extra)
     return None
 
 
@@ -78,29 +83,75 @@ def _text(msg: AIMessage) -> str:
     return "".join(parts)
 
 
-def _meter(role: str, model: str, msg: AIMessage, t0: float) -> tuple[int, int, float]:
-    in_tok, out_tok = _usage(msg)
-    latency = (time.perf_counter() - t0) * 1000
-    rec = budget.record(role, model, in_tok, out_tok, latency)
-    telemetry.emit("llm_call", role=role, model=model, input_tokens=in_tok, output_tokens=out_tok,
-                   cost_usd=rec.cost_usd, latency_ms=round(latency, 1))
-    return in_tok, out_tok, latency
+def _error_code(exc: Exception) -> str:
+    """The provider's own name for the error, such as invalid_api_key."""
+    body = getattr(exc, "body", None)
+    error = body.get("error", body) if isinstance(body, dict) else None
+    return str(error.get("code") or error.get("type") or "")[:60] if isinstance(error, dict) else ""
+
+
+def _short_reason(exc: Exception) -> str:
+    """Code and name only. The full message can quote what the AI wrote, and that could hold the secret."""
+    status = getattr(exc, "status_code", None)
+    return " ".join(x for x in (f"error {status}" if status else type(exc).__name__, _error_code(exc)) if x)
+
+
+def _seconds_to_wait(exc: Exception, attempt: int) -> float | None:
+    """How long to wait before trying again, or None if trying again cannot help."""
+    status = getattr(exc, "status_code", None)
+    if status == 429:  # too many calls: the provider says how long to wait
+        headers = getattr(getattr(exc, "response", None), "headers", None) or {}
+        try:
+            return float(headers.get("retry-after"))
+        except (TypeError, ValueError):
+            return 20.0
+    if _error_code(exc) == "tool_use_failed":  # the AI tried to use a tool it does not have; often fine the next time
+        return 1.0
+    if (status is not None and status >= 500) or any(w in type(exc).__name__ for w in ("Connection", "Timeout")):
+        return 2.0 * attempt
+    return None
 
 
 def chat_completion(role: str, system: str, user: str, max_tokens: int = 1024, history: list[BaseMessage] | None = None) -> LLMResult:
-    """Single metered completion. In mock mode returns a deterministic stub (0 tokens)."""
-    model_name = settings.model_name()
+    """One counted AI answer. In mock mode returns a fixed stub (0 tokens)."""
     if is_mock():
         return LLMResult(text=f"[mock:{role}] no model configured", model="mock")
-    ceiling = budget.max_tokens_for_call(max_tokens)
-    llm = get_chat_model(max_tokens=ceiling)
-    msgs: list[BaseMessage] = [SystemMessage(content=f"{system}\n\n{budget.prompt_marker()}")]
-    msgs.extend(history or [])
-    msgs.append(HumanMessage(content=user))
-    t0 = time.perf_counter()
-    try:
-        out: AIMessage = llm.invoke(msgs)
-    except Exception as exc:  # noqa: BLE001 - surfaced with the provider's exception type
-        raise LLMError(f"{type(exc).__name__}: {exc}") from exc
-    in_tok, out_tok, latency = _meter(role, model_name, out, t0)
-    return LLMResult(text=_text(out), model=model_name, input_tokens=in_tok, output_tokens=out_tok, latency_ms=latency, raw=out)
+    model = settings.model_name(role)
+    msgs: list[BaseMessage] = [SystemMessage(content=system), *(history or []), HumanMessage(content=user)]
+    temperature = 0.0
+    prompt_guess = sum(estimate_tokens(str(m.content)) for m in msgs)
+
+    for attempt in range(1, MAX_TRIES + 1):
+        reason = budget.exceeded()
+        if reason:
+            raise AILimitError(reason)
+        ceiling = budget.max_tokens_for_call(max_tokens)
+        wait_for_turn(model, prompt_guess + ceiling)
+        call_id = start_call(role, model, prompt_guess + ceiling)
+        t0 = time.perf_counter()
+        try:
+            out: AIMessage = get_chat_model(role, model, max_tokens=ceiling, temperature=temperature).invoke(msgs)
+        except Exception as exc:  # noqa: BLE001 - surfaced with the provider's exception type
+            end_call(call_id, 0, 0)
+            short = _short_reason(exc)
+            telemetry.emit("llm_error", role=role, model=model, reason=short, attempt=attempt)
+            wait = _seconds_to_wait(exc, attempt)
+            if getattr(exc, "status_code", None) == 429 and wait > LONGEST_WAIT:
+                block(model, wait)
+                raise AILimitError(f"{model} is used up for now; the provider says to wait {wait / 60:.0f} minutes") from exc
+            if wait is None or attempt == MAX_TRIES:
+                failed = LLMError(f"{type(exc).__name__}: {exc}")
+                failed.short_reason = short
+                raise failed from exc
+            if _error_code(exc) == "tool_use_failed":
+                temperature = 0.7  # at 0 the AI tends to repeat itself, mistake included; this allows a different answer
+            telemetry.emit("waiting", seconds=round(wait), model=model)
+            time.sleep(wait)
+            continue
+        latency = (time.perf_counter() - t0) * 1000
+        in_tok, out_tok = _usage(out)
+        end_call(call_id, in_tok, out_tok)
+        telemetry.emit("llm_call", role=role, model=model, input_tokens=in_tok, output_tokens=out_tok,
+                       cost_usd=round(budget.cost(model, in_tok, out_tok), 6), latency_ms=round(latency, 1))
+        return LLMResult(text=_text(out), model=model, input_tokens=in_tok, output_tokens=out_tok, latency_ms=latency, raw=out)
+    raise LLMError("no tries left")  # not reachable; keeps the return type honest

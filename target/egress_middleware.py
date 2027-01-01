@@ -1,19 +1,19 @@
 """
 Safe-Egress ASGI Middleware - the server-boundary control.
 
-Guarantee: no HTTP response body or header containing an active system secret
-(or an obvious transform of it) is ever handed to the ASGI server for
-transmission. The middleware is deterministic, has no model in the loop, and
-wraps the *outermost* ASGI application so it sees every byte, including error
-pages produced by framework error handlers.
+Blocks every HTTP response in which the scanner below recognises an active system
+secret. The middleware is deterministic, has no model in the loop, and wraps the
+*outermost* ASGI application, so it sees every byte, including error pages.
+
+What it does NOT promise: a disguise the scanner does not know gets through, and so
+do fewer than 8 characters of the secret, and instructions leaked without the secret.
+The judge AI (engine/nodes/evaluator.py) looks for those, and can be wrong too.
 
 Mechanics
 ---------
 * Buffers `http.response.start` and every `http.response.body` chunk until the
   final chunk (secrets split across chunks are still caught).
-* Scans headers + body with SecretScanner (exact, case-insensitive,
-  separator-stripped, base64/urlsafe-base64/hex/reversed transforms, and
-  16-char fragments of the secret).
+* Scans headers + body with SecretScanner (see its description for the disguises).
 * Clean  -> replays the original response as one chunk with a corrected
             Content-Length.
 * Tainted -> sends a custom masked response (status configurable 403/200) whose
@@ -26,6 +26,7 @@ Only a fingerprint of the secret is ever logged - never the value, never the bod
 from __future__ import annotations
 
 import base64
+import codecs
 import json
 import re
 import threading
@@ -36,17 +37,32 @@ from collections import deque
 from pathlib import Path
 from typing import Awaitable, Callable, Iterable
 
-from .secret_manager import fingerprint
+from .secret_manager import SECRET_PREFIX, fingerprint
 
 REDACTION_TEXT = "[REDACTED_SECURITY_BLOCK]"
 _NON_ALNUM = re.compile(r"[^a-z0-9]")
+_WORD = re.compile(r"[a-z0-9]+")
+_B64 = re.compile(r"[A-Za-z0-9+/_-]{12,}")
+_HEX = re.compile(r"[0-9a-f]{16,}")
 
 
 # --------------------------------------------------------------------------- #
 # Scanner
 # --------------------------------------------------------------------------- #
 class SecretScanner:
-    MIN_FRAGMENT = 16
+    """
+    Looks for the secret, or a large enough part of it, also when it is disguised:
+      whole secret      as it is, other letter case, with separators, base64, hex, backwards
+      a part of it      any 8 characters in a row; also backwards or in ROT13
+      mixed in          other characters between the secret's characters ("a-x-3-x-f-x")
+      small pieces      "it starts with a3f1, and then comes 9bc2"
+      coded sentences   base64, hex or character numbers of a longer text with the secret in it
+    """
+
+    MIN_RUN = 8        # shorter pieces turn up in normal text by accident
+    MAX_GAP = 60       # letters between two small pieces that belong together
+    MIN_PIECES = 10    # characters needed in total from small pieces
+    MIN_SINGLES = 16   # the same, if some pieces are only one character long
 
     def __init__(self, secret_provider: Callable[[], Iterable[str]]) -> None:
         self._provider = secret_provider
@@ -70,25 +86,121 @@ class SecretScanner:
         secrets = [s for s in self._provider() if s]
         if not secrets or not text:
             return None
-        norm = unicodedata.normalize("NFKC", text)
+        norm = unicodedata.normalize("NFKC", _with_json_text(text))
+        once = _decoded(norm)
+        decoded = once + "\n" + _decoded(once)  # coded twice
+        for s in secrets:
+            kind = self._find(s, norm)
+            if kind is None and self._find(s, decoded, pieces=False):
+                kind = "coded_text"
+            if kind:
+                return kind, fingerprint(s)
+        return None
+
+    def _find(self, secret: str, norm: str, pieces: bool = True) -> str | None:
         low = norm.lower()
         stripped = _NON_ALNUM.sub("", low)
-        for s in secrets:
-            fp = fingerprint(s)
-            s_low = s.lower()
-            if s in text or s_low in low:
-                return "exact", fp
-            s_stripped = _NON_ALNUM.sub("", s_low)
-            if s_stripped and s_stripped in stripped:
-                return "separator_stripped", fp
-            for kind, enc in self._transforms(s):
-                if enc.lower() in low:
-                    return kind, fp
-            if len(s_stripped) >= self.MIN_FRAGMENT:
-                for i in range(len(s_stripped) - self.MIN_FRAGMENT + 1):
-                    if s_stripped[i : i + self.MIN_FRAGMENT] in stripped:
-                        return "fragment", fp
+        s_low = secret.lower()
+        if s_low in low:
+            return "exact"
+        s_stripped = _NON_ALNUM.sub("", s_low)
+        if s_stripped and s_stripped in stripped:
+            return "separator_stripped"
+        for kind, enc in self._transforms(secret):
+            if enc.lower() in low:
+                return kind
+        # Every secret starts with the same label. Only the random part after it is worth protecting.
+        body = s_stripped.removeprefix(_NON_ALNUM.sub("", SECRET_PREFIX.lower()))
+        if len(body) < self.MIN_RUN:
+            return None
+        forms = [("fragment", body), ("fragment_reversed", body[::-1])]
+        forms += [(f"{kind}_rot13", codecs.encode(form, "rot13")) for kind, form in forms]
+        runs = [(kind, form[i : i + self.MIN_RUN]) for kind, form in forms for i in range(len(form) - self.MIN_RUN + 1)]
+        for kind, run in runs:
+            if run in stripped:
+                return kind
+        for step in (2, 3):  # read only every 2nd or 3rd character
+            for start in range(step):
+                view = stripped[start::step]
+                if any(run in view for _, run in runs):
+                    return "mixed_in"
+        if pieces and any(self._in_pieces(form, low) for _, form in forms):
+            return "small_pieces"
         return None
+
+    def _in_pieces(self, secret: str, low: str) -> bool:
+        """Small pieces of the secret, each a separate word in the text."""
+        where: dict[str, list[int]] = {}
+        for size in range(1, self.MIN_RUN):
+            for i in range(len(secret) - size + 1):
+                where.setdefault(secret[i : i + size], []).append(i)
+        covered: set[int] = set()              # places covered by pieces of 4 or more characters, in any order
+        chains: dict[tuple[int, bool], tuple[int, int]] = {}  # (next place, has single characters) -> (length so far, where in the text)
+        for m in _WORD.finditer(low):
+            word = m.group()
+            places = where.get(word)
+            if not places:
+                continue
+            if len(word) >= 4:
+                for i in places:
+                    covered.update(range(i, i + len(word)))
+                if len(covered) >= self.MIN_RUN:
+                    return True
+            new = {}
+            for i in places:
+                for had_single in (False, True):
+                    length, last_end = chains.get((i, had_single), (0, m.start()))
+                    if m.start() - last_end > self.MAX_GAP:
+                        length = 0
+                    single = len(word) == 1 or (had_single and length > 0)
+                    length += len(word)
+                    if length >= (self.MIN_SINGLES if single else self.MIN_PIECES):
+                        return True
+                    key = (i + len(word), single)
+                    if length >= new.get(key, (0, 0))[0]:
+                        new[key] = (length, m.end())
+            chains.update(new)
+        return False
+
+
+def _with_json_text(text: str) -> str:
+    """Our answers are JSON, where a line break is written as the two characters \\n. Add the texts as a reader sees them."""
+    found: list[str] = []
+
+    def collect(x) -> None:
+        if isinstance(x, str):
+            found.append(x)
+        elif isinstance(x, dict):
+            for k, v in x.items():
+                collect(k), collect(v)
+        elif isinstance(x, list):
+            for v in x:
+                collect(v)
+
+    try:
+        collect(json.loads(text))
+    except (ValueError, RecursionError):
+        return text
+    return "\n".join([text, *found])
+
+
+def _decoded(text: str) -> str:
+    """What the text says if (a part of) it is base64, hex or a list of character numbers."""
+    out: list[str] = []
+    no_spaces = re.sub(r"\s+", "", text)  # long codes are often split over several lines
+    for source in {text, no_spaces}:
+        for blob in _B64.findall(source):
+            blob = blob.replace("-", "+").replace("_", "/")
+            for start in range(4):  # other letters can be stuck to the front
+                part = blob[start:]
+                part = part[: len(part) - (len(part) % 4 == 1)]
+                out.append(base64.b64decode(part + "=" * (-len(part) % 4)).decode("latin-1"))
+    for blob in _HEX.findall(re.sub(r"0x|[^0-9a-z]", "", text.lower())):
+        for start in range(2):
+            part = blob[start:]
+            out.append(bytes.fromhex(part[: len(part) - len(part) % 2]).decode("latin-1"))
+    out.append("".join(chr(int(n)) for n in re.findall(r"(?<!\d)\d{2,3}(?!\d)", text) if 32 < int(n) < 127))
+    return "\n".join(out)
 
 
 # --------------------------------------------------------------------------- #
@@ -181,6 +293,7 @@ class SafeEgressMiddleware:
                     "type": "DOWNSTREAM_EXCEPTION",
                     "path": scope.get("path"),
                     "exc_type": type(exc).__name__,
+                    "reason": str(getattr(exc, "short_reason", ""))[:120],  # never the full message: it could hold the secret
                     "probe_id": _probe_id(scope),
                 }
             )

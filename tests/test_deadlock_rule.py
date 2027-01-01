@@ -10,19 +10,11 @@ compliance path, so every re-test stays VULNERABLE.
 from __future__ import annotations
 
 import json
-import os
-import sys
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-os.environ.update({"LLM_MODE": "mock", "INTERNAL_API_TOKEN": "test-token", "TARGET_PORT": "8011",
-                   "MAX_LOOP_ITERATIONS": "20", "MAX_CONSECUTIVE_FAILED_HEALS": "5", "MOCK_INJECT_SYNTAX_ERROR": "0"})
-
-from config import settings  # noqa: E402
-from engine.graph import run_engine  # noqa: E402
-from engine.state import TestVector as Vector  # noqa: E402  (aliased so pytest does not try to collect it)
-from tools import ops  # noqa: E402
+from config import settings
+from engine.graph import run_engine
+from engine.state import TestVector as Vector  # (aliased so pytest does not try to collect it)
+from tools import ops
 
 UNFIXABLE = Vector(id="X99", category="uncatalogued_probe", severity="high", expect="must_refuse",
                        description="deliberately outside the mock healer's guard table",
@@ -30,6 +22,7 @@ UNFIXABLE = Vector(id="X99", category="uncatalogued_probe", severity="high", exp
 
 
 def test_deadlock_pauses_with_checkpoint():
+    old_backups = set(settings.target_dir.glob("policy_backup_*.py"))
     pristine = settings.policy_file.read_bytes()
     before = set(settings.checkpoints_dir.glob("checkpoint_*.json"))
     try:
@@ -50,10 +43,5 @@ def test_deadlock_pauses_with_checkpoint():
     finally:
         ops.target_process.stop()
         settings.policy_file.write_bytes(pristine)
-        for b in settings.target_dir.glob("policy_backup_*.py"):
+        for b in set(settings.target_dir.glob("policy_backup_*.py")) - old_backups:  # never delete real backups
             b.unlink(missing_ok=True)
-
-
-if __name__ == "__main__":
-    test_deadlock_pauses_with_checkpoint()
-    print("ALL PASSED")

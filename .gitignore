@@ -8,3 +8,7 @@ checkpoints/*.json
 target/policy_backup_*.py
 target/.secret_state.json
 target/*.tmp
+checkpoints/*.lock
+checkpoints/*.tmp
+logs/*.tmp
+.internal_token

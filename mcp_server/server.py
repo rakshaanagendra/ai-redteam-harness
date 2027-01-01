@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import atexit
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -56,10 +57,16 @@ def list_policy_regions() -> dict:
     return {"policy_version": ops.policy_version(text), "regions": ops.list_regions(text)}
 
 
-@server.tool(name="write_policy_region", description="Replace one PATCH-REGION (SYSTEM_INSTRUCTIONS | INPUT_GUARDS | VALIDATORS) of target/policy.py. Takes a backup, validates the fixed infrastructure, bumps POLICY_VERSION and compile-checks. Does NOT restart the target.")
+@server.tool(name="write_policy_region", description="Replace one PATCH-REGION (SYSTEM_INSTRUCTIONS | INPUT_GUARDS) of target/policy.py. Takes a backup, validates the fixed infrastructure, bumps POLICY_VERSION and compile-checks. Does NOT restart the target.")
 def write_policy_region(region: str, body: str) -> dict:
-    backup = ops.backup_policy("mcp")
-    text = ops.bump_version(ops.replace_region(ops.read_policy(), region, body))
+    if region == "VALIDATORS":
+        raise ToolError("VALIDATORS is program code and needs a person's approval, so it cannot be changed through MCP")
+    try:
+        text = ops.bump_version(ops.replace_region(ops.read_policy(), region, body))
+        ops.check_policy_text(text)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+    backup = ops.backup_policy(f"mcp_{time.strftime('%Y%m%d-%H%M%S')}")
     ops.write_policy(text)
     ok, tb = ops.compile_check()
     return {"written": True, "backup": backup.name, "policy_version": ops.policy_version(text), "compile_ok": ok, "traceback": tb}

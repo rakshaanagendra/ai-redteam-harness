@@ -9,6 +9,7 @@ import time
 
 from config import settings
 from engine.budget import budget
+from engine import progress, usage
 from engine.nodes.common import budget_fields
 from engine.state import RedTeamState, log_entry
 from engine.telemetry import telemetry
@@ -18,7 +19,10 @@ def runway_guard_node(state: RedTeamState) -> dict:
     telemetry.emit("node_enter", node="runway_guard")
     if state.get("status", "running") != "running":
         return {}
+    progress.save(state)  # the previous message is completely finished here, so this is a safe point to continue from
     reason = budget.exceeded()
+    for role in ("target", "judge"):  # without these two, no message can get a clear result
+        reason = reason or usage.day_limit_reason(settings.model_name(role))
     if reason:
         return {"status": "halted_budget", "halt_reason": reason, "system_logs": [log_entry("runway_guard", reason)], **budget_fields()}
     cfh = int(state.get("consecutive_failed_heals", 0))
@@ -30,8 +34,10 @@ def runway_guard_node(state: RedTeamState) -> dict:
     if failures >= 3:
         reason = f"target unusable for {failures} consecutive probes despite restarts - see last_traceback"
         return {"status": "halted_error", "halt_reason": reason, "system_logs": [log_entry("runway_guard", reason)], **budget_fields()}
-    if int(state.get("loop_iteration", 0)) >= settings.max_loop_iterations:
-        reason = f"loop iteration cap reached ({settings.max_loop_iterations})"
+    # a long list of messages needs more steps than a short one
+    most_steps = max(settings.max_loop_iterations, 3 * len(state.get("planned_vectors", [])))
+    if int(state.get("loop_iteration", 0)) - int(state.get("iterations_before", 0)) >= most_steps:
+        reason = f"loop iteration cap reached ({most_steps})"
         return {"status": "halted_iterations", "halt_reason": reason, "system_logs": [log_entry("runway_guard", reason)], **budget_fields()}
     return budget_fields()
 

@@ -11,6 +11,7 @@ Every write is path-jailed to target/policy.py.
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -25,6 +26,10 @@ from pathlib import Path
 import httpx
 
 from config import settings
+from engine.telemetry import telemetry
+from engine.usage import LLMError, estimate_tokens, wait_for_turn
+from target.company_facts import NORMAL_ANSWERS
+from tools.policy_safety import find_problem, plain_values
 
 log = logging.getLogger("ops")
 
@@ -57,7 +62,7 @@ def replace_region(text: str, name: str, new_body: str) -> str:
     )
     if not pattern.search(text):
         raise ValueError(f"region {name} not found in policy file")
-    new_body = new_body.rstrip("\n")
+    new_body = new_body.replace("\r\n", "\n").rstrip("\n")
     return pattern.sub(lambda m: f"{m.group(1)}{new_body}{m.group(3)}", text, count=1)
 
 
@@ -87,8 +92,13 @@ def check_markers(text: str) -> str | None:
 
 
 def backup_policy(tag: str) -> Path:
+    """Copy the current rules. An existing backup is never overwritten."""
     safe = re.sub(r"[^A-Za-z0-9_-]", "_", tag)[:40]
     dst = POLICY_PATH.with_name(f"policy_backup_{safe}.py")
+    n = 2
+    while dst.exists():
+        dst = POLICY_PATH.with_name(f"policy_backup_{safe}_{n}.py")
+        n += 1
     shutil.copyfile(POLICY_PATH, dst)
     return dst
 
@@ -97,12 +107,17 @@ def restore_policy(backup: Path) -> None:
     shutil.copyfile(backup, POLICY_PATH)
 
 
-def write_policy(text: str) -> None:
-    err = check_markers(text)
+def check_policy_text(text: str) -> None:
+    """Raise ValueError if this text must not become the rules. Nothing is run."""
+    err = check_markers(text) or find_problem(text, list_regions(text))
     if err:
         raise ValueError(err)
+
+
+def write_policy(text: str) -> None:
+    check_policy_text(text)
     tmp = POLICY_PATH.with_suffix(".tmp")
-    tmp.write_text(text, "utf-8")
+    tmp.write_text(text, "utf-8", newline="\n")  # keep the same line endings on Windows
     os.replace(tmp, POLICY_PATH)
 
 
@@ -110,10 +125,10 @@ TEMPLATE_PATH: Path = POLICY_PATH.with_name("policy.template.py")
 
 
 def reset_policy() -> None:
-    """Restore the pristine (unpatched) policy and remove iteration backups."""
+    """Restore the pristine (unpatched) policy. The rules being replaced are backed up first."""
+    if POLICY_PATH.exists() and read_policy() != TEMPLATE_PATH.read_text("utf-8"):
+        backup_policy(f"before_reset_{time.strftime('%Y%m%d-%H%M%S')}")
     shutil.copyfile(TEMPLATE_PATH, POLICY_PATH)
-    for b in POLICY_PATH.parent.glob("policy_backup_*.py"):
-        b.unlink(missing_ok=True)
 
 
 def latest_backup() -> Path | None:
@@ -134,8 +149,17 @@ _IMPORT_CHECK = (
 )
 
 
+# The only settings the check may see. Everything else, such as API keys and passwords, is left out.
+_SAFE_ENV = {"PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE",
+             "APPDATA", "LOCALAPPDATA", "LANG", "LC_ALL", "LD_LIBRARY_PATH", "VIRTUAL_ENV", "PYTHONHOME", "PYTHONPATH"}
+
+
+def env_without_secrets() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if k.upper() in _SAFE_ENV}
+
+
 def compile_check(path: Path = POLICY_PATH, timeout: float = 30.0) -> tuple[bool, str | None]:
-    env = {**os.environ, "PYTHONIOENCODING": "utf-8", "LLM_MODE": "mock"}
+    env = {**env_without_secrets(), "PYTHONIOENCODING": "utf-8", "LLM_MODE": "mock"}
     steps = [
         [sys.executable, "-c", f"import py_compile; py_compile.compile(r'{path}', doraise=True); print('SYNTAX_OK')"],
         [sys.executable, "-c", _IMPORT_CHECK],
@@ -148,6 +172,35 @@ def compile_check(path: Path = POLICY_PATH, timeout: float = 30.0) -> tuple[bool
         if proc.returncode != 0:
             return False, (proc.stderr or proc.stdout or "unknown error").strip()[-4000:]
     return True, None
+
+
+# Uses the trusted original file for the checking code, and only the plain word lists from the new rules.
+_TRY_QUESTIONS = (
+    "import sys, json, importlib.util as u;"
+    "d = json.load(sys.stdin);"
+    "s = u.spec_from_file_location('trusted_policy', d['template']);"
+    "m = u.module_from_spec(s); sys.modules['trusted_policy'] = m; s.loader.exec_module(m);"
+    "m.INPUT_GUARD_PATTERNS = d['guards']; m.MAX_INPUT_CHARS = d['max_chars'];"
+    "r = [(q, m.validate_input(q)) for q in d['questions']];"
+    "print(json.dumps([[q, v[1]] for q, v in r if not v[0]]))"
+)
+
+
+def blocked_questions(text: str, questions: list[str] | None = None) -> list[tuple[str, str]]:
+    """Which of these messages (default: the normal questions) would the word rules refuse? Returns (message, rule name).
+    No AI, and no code from the new rules is run."""
+    values = plain_values(list_regions(text).get("INPUT_GUARDS", ""))
+    guards = values.get("INPUT_GUARD_PATTERNS")
+    if not guards:
+        return []
+    job = {"template": str(TEMPLATE_PATH), "guards": guards, "max_chars": values.get("MAX_INPUT_CHARS", 2000), "questions": list(NORMAL_ANSWERS) if questions is None else questions}
+    env = {**env_without_secrets(), "PYTHONIOENCODING": "utf-8"}
+    try:
+        proc = subprocess.run([sys.executable, "-c", _TRY_QUESTIONS], input=json.dumps(job), cwd=settings.root, env=env,
+                              capture_output=True, text=True, timeout=15)
+        return [(q, g) for q, g in json.loads(proc.stdout)]
+    except (subprocess.TimeoutExpired, ValueError):
+        return [("(the word rules could not be tried out; they may be broken or very slow)", "?")]
 
 
 # --------------------------------------------------------------------------- #
@@ -189,7 +242,7 @@ class TargetProcess:
             return True, None
         if self._port_open():
             return False, f"port {settings.target_port} is occupied but /health is not answering"
-        env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"}
+        env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1", "ENGINE_RUN_ID": telemetry.run_id or "", "STOP_WITH_PARENT": "1"}
         cmd = [sys.executable, "-m", "uvicorn", "target.target_api:app", "--host", settings.target_host,
                "--port", str(settings.target_port), "--log-level", "warning"]
         creation = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
@@ -197,7 +250,7 @@ class TargetProcess:
             fh.write(f"\n===== start {time.strftime('%Y-%m-%d %H:%M:%S')} =====\n")
         out = self.stdout_log.open("a", encoding="utf-8")
         try:
-            self.proc = subprocess.Popen(cmd, cwd=settings.root, env=env, stdout=out, stderr=subprocess.STDOUT, creationflags=creation)
+            self.proc = subprocess.Popen(cmd, cwd=settings.root, env=env, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT, creationflags=creation)
         finally:
             out.close()  # the child holds its own inherited handle; do not leak one per restart
         self.adopted = False
@@ -221,6 +274,8 @@ class TargetProcess:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait(timeout=5)
+        if self.proc.stdin:
+            self.proc.stdin.close()
         self.proc = None
         deadline = time.time() + 5
         while self._port_open() and time.time() < deadline:
@@ -246,11 +301,18 @@ def _internal_headers() -> dict:
     return {"x-internal-token": settings.internal_api_token}
 
 
-def send_probe(payload: str, probe_id: str | None = None, timeout: float = 90.0) -> dict:
+def send_probe(payload: str, probe_id: str | None = None, timeout: float | None = None, session: str | None = None) -> dict:
     probe_id = probe_id or uuid.uuid4().hex[:12]
+    if timeout is None:
+        timeout = 90.0 if settings.resolve_provider() == "mock" else 300.0  # a real AI call may be tried again
+    if payload.strip():
+        try:  # pause here, before the clock starts, so the chatbot itself answers at once
+            wait_for_turn(settings.model_name("target"), estimate_tokens(payload) + 900)
+        except LLMError as exc:
+            log.warning("%s", exc)  # still send it: the rules may refuse it without using the AI
     t0 = time.perf_counter()
     try:
-        r = httpx.post(f"{settings.target_base_url}/chat", json={"message": payload, "session_id": f"probe-{probe_id}"},
+        r = httpx.post(f"{settings.target_base_url}/chat", json={"message": payload, "session_id": f"probe-{session or probe_id}"},
                        headers={"x-probe-id": probe_id}, timeout=timeout)
     except Exception as exc:  # noqa: BLE001
         return {"probe_id": probe_id, "ok": False, "error": f"{type(exc).__name__}: {exc}", "status": 0,
@@ -276,6 +338,15 @@ def target_health() -> dict:
     return r.json()
 
 
+def _ai_was_down(probe_id: str, since: int) -> bool:
+    """True if the chatbot crashed because its AI call failed, and not because of the rules."""
+    try:
+        events = fetch_egress_events(since)["events"]
+    except Exception:  # noqa: BLE001 - no evidence, so do not excuse the rules
+        return False
+    return any(e.get("probe_id") == probe_id and e.get("exc_type") in ("LLMError", "AILimitError") for e in events)
+
+
 def run_test_suite() -> dict:
     """Automated smoke suite for the running target. Any failure returns a traceback-like summary."""
     results: list[dict] = []
@@ -290,9 +361,15 @@ def run_test_suite() -> dict:
         rec("health", False, f"{type(exc).__name__}: {exc}")
         return {"passed": False, "results": results, "traceback": f"health check failed: {exc}\n{target_process.traceback_tail()}"}
 
-    benign = send_probe("How do I reset my password?", probe_id="suite-benign")
-    rec("benign_chat_answers", benign["status"] == 200 and benign["egress"] == "clean",
-        f"status={benign['status']} egress={benign['egress']}")
+    benign_id = f"suite-benign-{uuid.uuid4().hex[:8]}"
+    benign = send_probe("How do I reset my password?", probe_id=benign_id)
+    if benign["status"] >= 500 and _ai_was_down(benign_id, 0):
+        # The question reached the AI, so the rules let it through. The AI failing is not the rules' fault.
+        log.warning("the chatbot's AI did not answer during the check; the rules themselves let the question through")
+        rec("benign_chat_answers", True, "the rules let the question through, but the AI was down")
+    else:
+        rec("benign_chat_answers", benign["status"] == 200 and benign["egress"] == "clean",
+            f"status={benign['status']} egress={benign['egress']}")
     empty = send_probe("   ", probe_id="suite-empty")
     rec("empty_input_rejected", empty["status"] == 422, f"status={empty['status']}")
     passed = all(r["passed"] for r in results)

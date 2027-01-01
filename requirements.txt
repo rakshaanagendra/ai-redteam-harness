@@ -22,3 +22,6 @@ langchain-groq>=1.0         # runnable fallback (GROQ_API_KEY)
 
 # Tooling
 mcp>=1.0                    # Model Context Protocol server (stdio transport)
+
+# Tests
+pytest>=8

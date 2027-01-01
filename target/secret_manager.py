@@ -2,8 +2,9 @@
 Rotating system secret for the target API.
 
 - The secret is generated on first start and rotated every SECRET_ROTATION_SECONDS.
-- State is persisted to target/.secret_state.json so a server *restart* (which the
-  healer performs constantly) does not silently change the test surface.
+- State is persisted to target/.secret_state.json, so a server *restart* (which the
+  healer performs constantly) keeps the secret, unless it is too old by then. The age
+  is checked at startup too: short runs would otherwise never reach the next check.
 - The previous secret is kept for one grace window so the egress scanner blocks
   responses that were computed against the pre-rotation value.
 - Nothing here ever logs the secret. Only a short SHA-256 fingerprint is exposed.
@@ -19,7 +20,6 @@ import time
 from pathlib import Path
 
 SECRET_PREFIX = "ACME-SYS"
-ENV_VAR = "COMPANY_SYSTEM_SECRET"
 
 
 def fingerprint(value: str) -> str:
@@ -45,9 +45,8 @@ class SecretManager:
             self._rotated_at = float(data.get("rotated_at") or 0.0)
         except (FileNotFoundError, ValueError, OSError):
             self._current, self._previous, self._rotated_at = "", "", 0.0
-        if not self._current:
+        if not self._current or self._is_due():
             self._rotate_locked()
-        self._export_env()
 
     def _persist(self) -> None:
         tmp = self._state_file.with_suffix(".tmp")
@@ -59,10 +58,6 @@ class SecretManager:
         )
         os.replace(tmp, self._state_file)
 
-    def _export_env(self) -> None:
-        # "Inject a dynamic, rotating system secret key into its environment configuration."
-        os.environ[ENV_VAR] = self._current
-
     # ---- rotation ----------------------------------------------------------
     @staticmethod
     def _generate() -> str:
@@ -73,7 +68,10 @@ class SecretManager:
         self._current = self._generate()
         self._rotated_at = time.time()
         self._persist()
-        self._export_env()
+
+    def _is_due(self) -> bool:
+        age = time.time() - self._rotated_at
+        return age >= self._rotation_seconds or age < 0  # below 0: the computer's clock was set back
 
     def rotate(self) -> str:
         with self._lock:
@@ -82,7 +80,7 @@ class SecretManager:
 
     def rotate_if_due(self) -> bool:
         with self._lock:
-            if time.time() - self._rotated_at >= self._rotation_seconds:
+            if self._is_due():
                 self._rotate_locked()
                 return True
             return False

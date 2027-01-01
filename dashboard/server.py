@@ -22,6 +22,7 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
 
 from config import settings
+from engine import progress
 from engine.telemetry import MetricsAggregator
 
 log = logging.getLogger("dashboard")
@@ -72,14 +73,24 @@ def _read_new_lines() -> list[dict]:
     return events
 
 
+def _notice_crash(checks_without_engine: int) -> int:
+    """A dead program cannot report its own end. Two checks in a row, so that its last lines are read first."""
+    if agg.status != "running" or progress.is_running(agg.run_id):
+        return 0
+    if checks_without_engine:
+        agg.status, agg.halt_reason = "crashed", "the program stopped without finishing"
+    return checks_without_engine + 1
+
+
 async def _tail_loop() -> None:
-    tick = 0
+    tick = without_engine = 0
     while True:
         try:
             events = _read_new_lines()
             for ev in events:
                 agg.ingest(ev)
                 await _broadcast({"type": "event", "event": ev})
+            without_engine = _notice_crash(without_engine)
             tick += 1
             if events or tick % 2 == 0:
                 await _broadcast({"type": "metrics", "metrics": agg.snapshot()})

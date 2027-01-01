@@ -2,19 +2,12 @@
 from __future__ import annotations
 
 import json
-import os
-import sys
 import time
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-os.environ.setdefault("LLM_MODE", "mock")
+from fastapi.testclient import TestClient
 
-from fastapi.testclient import TestClient  # noqa: E402
-
-from config import settings  # noqa: E402
-from dashboard.server import app  # noqa: E402
+from config import settings
+from dashboard.server import app
 
 
 def test_dashboard_routes_and_ws():
@@ -40,8 +33,3 @@ def test_dashboard_routes_and_ws():
                 got_event = msg["type"] == "event" and msg["event"].get("run_id") == "dashboard-test"
             assert got_event, "tailed event never reached the websocket"
             assert client.get("/api/metrics").json()["mitigation"]["probes_sent"] == before + 1
-
-
-if __name__ == "__main__":
-    test_dashboard_routes_and_ws()
-    print("ALL PASSED")
